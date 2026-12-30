@@ -509,3 +509,250 @@ test('MyGo/Molly protocol contract shapes for search, browse, album, artist, lik
   const st = await plugin.stationNext({ id: 'ra.1' });
   assert.ok(Array.isArray(st) && st.length === 1 && st[0].id === '535824738');
 });
+
+test('Carbon P0/P1/P2 fixes: asset priority, tfhd.base_data_offset + mfra + native aesCtrBatch, 56B PSSH, multi-seg HLS, nested TTML x-bg & lang, library CRUD & favorites, long cookies, cbcs guard, pagination', async () => {
+  resetMocks();
+
+  // P0-1: selectCencPlaylistAsset must prefer song.assets 28:ctrp256 over hls-playlist-url (Master Playlist)
+  const picked256 = __internal.selectCencPlaylistAsset({
+    'hls-playlist-url': 'https://cdn.example/master.m3u8',
+    assets: [
+      { flavor: '32:ctrp64', URL: 'https://cdn.example/64.m3u8' },
+      { flavor: '28:ctrp256', URL: 'https://cdn.example/256.m3u8' }
+    ]
+  });
+  assert.equal(picked256.url, 'https://cdn.example/256.m3u8');
+  assert.equal(picked256.bitRate, 256000);
+
+  const picked64 = __internal.selectCencPlaylistAsset({
+    'hls-playlist-url': 'https://cdn.example/master.m3u8',
+    assets: [{ flavor: '32:ctrp64', URL: 'https://cdn.example/64.m3u8' }]
+  });
+  assert.equal(picked64.url, 'https://cdn.example/64.m3u8');
+  assert.equal(picked64.bitRate, 64000);
+
+  // P1-4: 56-byte Apple PSSH box with trailing protection_scheme='cenc' must yield exact 16-byte KID
+  const realKid = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
+  const wvPsshData = __internal.encodeProto([[1, 1], [2, realKid], [9, 0x63656e63]]);
+  const psshHdr = Buffer.alloc(24);
+  psshHdr.writeUInt32BE(0, 0); // v0
+  Buffer.from('edef8ba979d64acea3c827dcd51d21ed', 'hex').copy(psshHdr, 4);
+  psshHdr.writeUInt32BE(wvPsshData.length, 20);
+  const fullPsshBox = makeBox('pssh', psshHdr, wvPsshData);
+  assert.deepEqual(Buffer.from(__internal.extractWidevineKid16(new Uint8Array(fullPsshBox))), realKid);
+
+  // Widevine session must include algorithm=1 in WidevinePsshData
+  const wvSess = __internal.createWidevineSession(new Uint8Array(fullPsshBox));
+  const reqProto = __internal.decodeProto(wvSess.request);
+  const contentIdProto = __internal.decodeProto(reqProto.bytes(2));
+  const wvPsshProto = __internal.decodeProto(contentIdProto.bytes(1));
+  const innerPsshData = __internal.decodeProto(wvPsshProto.bytes(1));
+  assert.equal(innerPsshData.num(1), 1, 'WidevinePsshData.algorithm must be 1 (AESCTR)');
+  assert.deepEqual(Buffer.from(innerPsshData.bytes(2)), realKid);
+
+  // P1-3: Multi-segment CMAF HLS playlist collection
+  const multiPl = [
+    '#EXTM3U',
+    `#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="data:text/plain;base64,${Buffer.from(fullPsshBox).toString('base64')}",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"`,
+    '#EXT-X-MAP:URI="init.mp4"',
+    '#EXTINF:6.0,',
+    'seg_0.m4s',
+    '#EXTINF:6.5,',
+    'seg_1.m4s',
+    '#EXT-X-ENDLIST'
+  ].join('\n');
+  const parsedPl = __internal.parseAacHlsPlaylist(multiPl, 'https://aod.cdn-apple.com/dir/index.m3u8');
+  assert.equal(parsedPl.isMultiSegment, true);
+  assert.equal(parsedPl.mediaUri, 'https://aod.cdn-apple.com/dir/init.mp4');
+  assert.deepEqual(parsedPl.segments, [
+    'https://aod.cdn-apple.com/dir/seg_0.m4s',
+    'https://aod.cdn-apple.com/dir/seg_1.m4s'
+  ]);
+  assert.equal(parsedPl.duration, 12.5);
+
+  // P0-2 + P1-7 + P2-2: fMP4 with tfhd.base_data_offset (0x000001) + trailing mfra + native host.crypto.aesCtrBatch
+  const contentKey = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
+  const s1Plain = crypto.randomBytes(400);
+  const iv1 = Buffer.from('1122334455667788', 'hex');
+  const c1 = crypto.createCipheriv('aes-128-ctr', contentKey, Buffer.concat([iv1, Buffer.alloc(8)]));
+  const s1Enc = Buffer.concat([c1.update(s1Plain), c1.final()]);
+
+  const ftyp = makeBox('ftyp', Buffer.from('isom\x00\x00\x02\x00isommp41', 'binary'));
+  const mvhd = makeBox('mvhd', Buffer.alloc(100));
+  const frma = makeBox('frma', Buffer.from('mp4a', 'ascii'));
+  const schmPayload = Buffer.alloc(12);
+  schmPayload.write('cenc', 4, 4, 'ascii');
+  const schm = makeBox('schm', schmPayload);
+  const tencPayload = Buffer.alloc(24);
+  tencPayload[6] = 1;
+  tencPayload[7] = 8;
+  const tenc = makeBox('tenc', tencPayload);
+  const sinf = makeBox('sinf', frma, schm, makeBox('schi', tenc));
+  const enca = makeBox('enca', Buffer.alloc(28), makeBox('esds', Buffer.from([0, 0, 0, 0, 3, 1, 0])), sinf);
+  const stsdHdr = Buffer.alloc(8);
+  stsdHdr.writeUInt32BE(1, 4);
+  const moov = makeBox('moov', mvhd, makeBox('trak', makeBox('mdia', makeBox('minf', makeBox('stbl', makeBox('stsd', stsdHdr, enca))))), makeBox('pssh', Buffer.alloc(24)));
+  const sidx = makeBox('sidx', Buffer.alloc(40));
+
+  // Build moof with tfhd base_data_offset (0x000001) + trun data_offset (0x000201)
+  const tfhdPayload = Buffer.alloc(16);
+  tfhdPayload.writeUInt32BE(0x000001, 0);
+  tfhdPayload.writeUInt32BE(1, 4);
+  tfhdPayload.writeBigUInt64BE(BigInt(ftyp.length + moov.length + sidx.length), 8); // original moof start!
+  const tfhd = makeBox('tfhd', tfhdPayload);
+  const sencHdr = Buffer.alloc(8);
+  sencHdr.writeUInt32BE(0, 0); // no subsamples -> exercises native aesCtrBatch!
+  sencHdr.writeUInt32BE(1, 4);
+  const senc = makeBox('senc', sencHdr, iv1);
+  const trunPayload = Buffer.alloc(16);
+  trunPayload.writeUInt32BE(0x000201, 0);
+  trunPayload.writeUInt32BE(1, 4);
+  trunPayload.writeInt32BE(0, 8); // patched below
+  trunPayload.writeUInt32BE(s1Enc.length, 12);
+  const trun = makeBox('trun', trunPayload);
+  const moof = makeBox('moof', makeBox('mfhd', Buffer.alloc(8)), makeBox('traf', tfhd, trun, senc));
+  const trunPosInOrig = moof.indexOf(Buffer.from('trun', 'ascii'));
+  moof.writeInt32BE(moof.length + 8, trunPosInOrig + 4 + 8);
+  const mdat = makeBox('mdat', s1Enc);
+  const mfra = makeBox('mfra', Buffer.alloc(32));
+  const fullMp4 = new Uint8Array(Buffer.concat([ftyp, moov, sidx, moof, mdat, mfra]));
+
+  let batchCalls = 0;
+  globalThis.host.crypto = {
+    aesCtrBatch(key, data, ivsConcat, offsets, lengths) {
+      batchCalls++;
+      for (let i = 0; i < offsets.length; i++) {
+        const iv = Buffer.from(ivsConcat.subarray(i * 16, i * 16 + 16));
+        const dec = crypto.createCipheriv('aes-128-ctr', Buffer.from(key), iv);
+        const out = Buffer.concat([dec.update(data.subarray(offsets[i], offsets[i] + lengths[i])), dec.final()]);
+        data.set(out, offsets[i]);
+      }
+    }
+  };
+  const decWithBase = Buffer.from(__internal.decryptCencMp4(fullMp4, contentKey, 180));
+  delete globalThis.host.crypto;
+  assert.equal(batchCalls, 1, 'native host.crypto.aesCtrBatch must be invoked once for full-sample moof');
+  assert.equal(decWithBase.indexOf(Buffer.from('mfra', 'ascii')), -1, 'stale mfra must be stripped');
+  const newMoofPos = decWithBase.indexOf(Buffer.from('moof', 'ascii')) - 4;
+  const newTfhdPos = decWithBase.indexOf(Buffer.from('tfhd', 'ascii'), newMoofPos) - 4;
+  const newTrunPos = decWithBase.indexOf(Buffer.from('trun', 'ascii'), newMoofPos) - 4;
+  const updatedBase = Number(decWithBase.readBigUInt64BE(newTfhdPos + 16));
+  const updatedDataOff = decWithBase.readInt32BE(newTrunPos + 16);
+  assert.equal(updatedBase, newMoofPos, 'tfhd.base_data_offset must be rewritten to new moof byte offset');
+  assert.deepEqual(
+    decWithBase.subarray(updatedBase + updatedDataOff, updatedBase + updatedDataOff + s1Plain.length),
+    s1Plain,
+    'sample located via updated tfhd.base_data_offset + trun.data_offset must match plaintext bit-for-bit'
+  );
+
+  // P2-2: cbcs scheme must throw unsupported
+  const cbcsSchm = Buffer.alloc(12);
+  cbcsSchm.write('cbcs', 4, 4, 'ascii');
+  const cbcsMp4 = new Uint8Array(Buffer.concat([
+    ftyp,
+    makeBox('moov', mvhd, makeBox('trak', makeBox('mdia', makeBox('minf', makeBox('stbl', makeBox('stsd', stsdHdr,
+      makeBox('enca', Buffer.alloc(28), makeBox('sinf', frma, makeBox('schm', cbcsSchm), makeBox('schi', tenc)))
+    ))))))
+  ]));
+  assert.throws(() => __internal.decryptCencMp4(cbcsMp4, contentKey, 10), /Unsupported MP4 encryption scheme: cbcs/);
+
+  // P1-6: Nested x-bg background vocals & multi-language translation priority
+  const complexTtml = `
+    <tt><head><metadata>
+      <translations>
+        <translation type="subtitle" xml:lang="zh-Hans"><text itunes:for="L1">中文翻译</text></translation>
+        <translation type="pronunciation" xml:lang="en-Latn"><text itunes:for="L1">ni hao</text></translation>
+      </translations>
+    </metadata></head>
+    <body><div>
+      <p begin="00:01.000" end="00:04.000" itunes:key="L1">
+        <span begin="00:01.000" end="00:01.500">Lead</span>
+        <span ttm:role="x-bg"><span begin="00:02.000" end="00:02.500">(Back</span> <span begin="00:02.500" end="00:03.200">ground)</span></span>
+      </p>
+    </div></body></tt>`;
+  const parsedTtml = __internal.parseAppleTTML(complexTtml);
+  assert.equal(parsedTtml.lines.length, 1);
+  assert.equal(parsedTtml.lines[0].translation, '中文翻译');
+  assert.equal(parsedTtml.lines[0].words.length, 3, 'First nested x-bg word must NOT be swallowed');
+  assert.equal(parsedTtml.lines[0].text, 'Lead (Back ground)');
+
+  // P2-1: Long >10 KB Cookie + quoted media-user-token
+  const longCookie = `pad=${'a'.repeat(10000)}; media-user-token="Atza_LONG_TOKEN_12345=="; other=1`;
+  assert.equal(__internal.extractMediaUserToken(longCookie), 'Atza_LONG_TOKEN_12345==');
+
+  // P0-3 + P1-5 + P2-3: Library playlist mine/fixed, removeFromPlaylist catalog->i.* + mode=all, saveAlbum catalog->l.*, favorites, pagination
+  const jwtHeader = Buffer.from(JSON.stringify({ typ: 'JWT', alg: 'ES256', kid: 'WebPlayKid' })).toString('base64url');
+  const jwtPayload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 86400 })).toString('base64url');
+  storage.set('am_dev_token_v1', { token: `${jwtHeader}.${jwtPayload}.sig`, expiresAt: Date.now() + 86400_000 });
+  storage.set('am_session_v1', { mediaUserToken: 'mut_ok', storefront: 'cn', account: { id: 'u-1', name: 'Test' } });
+
+  const calls = [];
+  fetchHandler = async (url, init) => {
+    calls.push({ method: init.method || 'GET', url });
+    if (url.includes('/v1/me/library/playlists?')) {
+      return new Response(JSON.stringify({
+        data: [
+          { id: 'p.fav', type: 'library-playlists', attributes: { name: 'Favorite Songs', canEdit: false, tags: ['favorited'] } },
+          { id: 'p.mine', type: 'library-playlists', attributes: { name: 'My Mix', canEdit: true } }
+        ]
+      }), { status: 200 });
+    }
+    if (url.includes('/v1/me/library/playlists/p.mine/tracks') && (init.method || 'GET') === 'GET') {
+      return new Response(JSON.stringify({
+        data: [{ id: 'i.libSong99', type: 'library-songs', attributes: { name: 'S', artistName: 'A', playParams: { catalogId: '535824738' } } }]
+      }), { status: 200 });
+    }
+    if (url.includes('/v1/me/library/playlists/p.fav/tracks')) {
+      return new Response(JSON.stringify({
+        data: [{ id: 'i.fav1', type: 'library-songs', attributes: { name: 'FavSong', artistName: 'A', playParams: { catalogId: '777' } } }]
+      }), { status: 200 });
+    }
+    if (url.includes('/v1/catalog/cn/albums/535824700/library')) {
+      return new Response(JSON.stringify({ data: [{ id: 'l.libAlb1', type: 'library-albums' }] }), { status: 200 });
+    }
+    if (url.includes('/v1/catalog/cn/playlists/pl.big')) {
+      return new Response(JSON.stringify({
+        data: [{
+          id: 'pl.big',
+          type: 'playlists',
+          attributes: { name: 'Big' },
+          relationships: {
+            tracks: {
+              data: [{ id: '1', type: 'songs', attributes: { name: 'T1', artistName: 'A' } }],
+              next: '/v1/catalog/cn/playlists/pl.big/tracks?offset=1'
+            }
+          }
+        }]
+      }), { status: 200 });
+    }
+    if (url.includes('/v1/catalog/cn/playlists/pl.big/tracks?offset=1')) {
+      return new Response(JSON.stringify({
+        data: [{ id: '2', type: 'songs', attributes: { name: 'T2', artistName: 'A' } }]
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ data: [] }), { status: 200 });
+  };
+
+  const pls = await plugin.playlists();
+  assert.equal(pls[0].fixed, true);
+  assert.equal(pls[0].mine, false);
+  assert.equal(pls[1].mine, true);
+
+  await plugin.removeFromPlaylist({ id: 'p.mine', trackIds: ['535824738'] });
+  const delPlCall = calls.find((c) => c.method === 'DELETE' && c.url.includes('/p.mine/tracks'));
+  assert.ok(delPlCall && delPlCall.url.includes('i.libSong99') && delPlCall.url.includes('mode=all'));
+
+  await plugin.saveAlbum({ id: '535824700', on: false });
+  const delAlbCall = calls.find((c) => c.method === 'DELETE' && c.url.includes('/v1/me/library/albums/l.libAlb1'));
+  assert.ok(delAlbCall, 'saveAlbum(on:false) must resolve catalog ID to l.* library album ID');
+
+  await plugin.like({ id: '535824738', on: true });
+  assert.ok(calls.some((c) => c.method === 'POST' && c.url.includes('/v1/me/favorites')));
+
+  const favTracks = await plugin.liked({ offset: 0 });
+  assert.equal(favTracks.tracks.length, 1);
+  assert.equal(favTracks.tracks[0].id, '777');
+
+  const bigPl = await plugin.playlist({ id: 'pl.big' });
+  assert.equal(bigPl.tracks.length, 2, 'playlist() must follow relationships.tracks.next pagination');
+});

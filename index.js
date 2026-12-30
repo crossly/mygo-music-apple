@@ -892,10 +892,54 @@ function getWidevineDevice() {
   return dev;
 }
 
+function extractWidevineKid16(raw) {
+  if (!(raw instanceof Uint8Array) || raw.length === 0) {
+    throw new Error('Invalid Widevine KID');
+  }
+  if (raw.length === 16) return raw;
+  // Handle full ISO BMFF pssh box (e.g., 56-byte Apple PSSH with trailing protection_scheme field)
+  if (raw.length >= 32 && readFourCC(raw, 4) === 'pssh') {
+    const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    const version = raw[8];
+    let pos = 28; // size(4) + 'pssh'(4) + version/flags(4) + systemId(16)
+    let v1Kid = null;
+    if (version >= 1 && pos + 4 <= raw.length) {
+      const kidCount = dv.getUint32(pos, false);
+      pos += 4;
+      if (kidCount > 0 && pos + 16 <= raw.length) {
+        v1Kid = raw.subarray(pos, pos + 16);
+      }
+      pos += kidCount * 16;
+    }
+    if (pos + 4 <= raw.length) {
+      const dataSize = dv.getUint32(pos, false);
+      pos += 4;
+      if (dataSize > 0 && pos + dataSize <= raw.length) {
+        try {
+          const parsed = decodeProto(raw.subarray(pos, pos + dataSize));
+          const keyId = parsed.bytes(2);
+          if (keyId && keyId.length === 16) return keyId;
+        } catch (_) {}
+      }
+    }
+    if (v1Kid) return v1Kid;
+  }
+  // Handle raw WidevinePsshData protobuf without outer pssh box header
+  try {
+    const parsed = decodeProto(raw);
+    const keyId = parsed.bytes(2);
+    if (keyId && keyId.length === 16) return keyId;
+  } catch (_) {}
+  return raw.length > 16 ? raw.subarray(raw.length - 16) : raw;
+}
+
 function createWidevineSession(kidBytes, deviceOverride) {
   const dev = deviceOverride || getWidevineDevice();
-  const kid = kidBytes.length > 16 ? kidBytes.subarray(kidBytes.length - 16) : kidBytes;
-  const psshData = encodeProto([[2, kid]]);
+  const kid = extractWidevineKid16(kidBytes);
+  const psshData = encodeProto([
+    [1, 1], // algorithm = AESCTR (1)
+    [2, kid]
+  ]);
 
   const nowMs = BigInt(Date.now());
   const reqId = new Uint8Array(16);
@@ -1058,6 +1102,9 @@ function inspectAndCleanStsdEntry(buf, entryBox, encInfo) {
       for (const sc of sinfChildren) {
         if (sc.type === 'frma' && sc.end - sc.dataStart >= 4) {
           outType = readFourCC(buf, sc.dataStart);
+        } else if (sc.type === 'schm' && sc.end - sc.dataStart >= 8) {
+          // FullBox: version(1) + flags(3) + scheme_type(4)
+          encInfo.schemeType = readFourCC(buf, sc.dataStart + 4);
         } else if (sc.type === 'schi') {
           for (const tc of iterBoxes(buf, sc.dataStart, sc.end)) {
             if (tc.type === 'tenc' && tc.end - tc.dataStart >= 24) {
@@ -1075,6 +1122,9 @@ function inspectAndCleanStsdEntry(buf, entryBox, encInfo) {
             }
           }
         }
+      }
+      if (encInfo.schemeType && encInfo.schemeType !== 'cenc' && encInfo.schemeType !== 'cens') {
+        throw fail('unsupported', `Unsupported MP4 encryption scheme: ${encInfo.schemeType}`);
       }
       // Drop sinf box from decrypted sample entry
       continue;
@@ -1200,11 +1250,11 @@ function parseSencBox(buf, dataStart, end, defaultIVSize) {
   const hasSubSamples = (flags & 0x02) !== 0;
   const sampleCount = dv.getUint32(dataStart + 4, false);
   let pos = dataStart + 8;
-  const ivSize = defaultIVSize > 0 ? defaultIVSize : 8;
+  const ivSize = (typeof defaultIVSize === 'number' && defaultIVSize >= 0) ? defaultIVSize : 8;
   const entries = new Array(sampleCount);
   for (let i = 0; i < sampleCount; i++) {
     if (pos + ivSize > end) throw new Error('Truncated senc IV');
-    const iv = buf.subarray(pos, pos + ivSize);
+    const iv = ivSize > 0 ? buf.subarray(pos, pos + ivSize) : new Uint8Array(0);
     pos += ivSize;
     let subSamples = null;
     if (hasSubSamples) {
@@ -1277,41 +1327,56 @@ function parseTrun(buf, box, defaultSampleSize) {
 }
 
 function decryptCencMp4(rawBytes, contentKey16, durationSeconds = 0) {
-  const rk = aes128ExpandKey(contentKey16);
+  const hasNativeCtrBatch = typeof host !== 'undefined' && host && host.crypto &&
+    typeof host.crypto.aesCtrBatch === 'function';
+  let rk = null;
+  const ensureRk = () => {
+    if (!rk) rk = aes128ExpandKey(contentKey16);
+    return rk;
+  };
   const topBoxes = iterBoxes(rawBytes, 0, rawBytes.length);
   const encInfo = {
     defaultPerSampleIVSize: 8,
     defaultConstantIV: null,
     defaultKID: null,
+    schemeType: '',
     trexDefaultSampleSize: 0
   };
   const outChunks = [];
+  let currentOutOffset = 0;
+  const pushChunk = (chunk) => {
+    outChunks.push(chunk);
+    currentOutOffset += chunk.length;
+  };
   let pendingMoof = null;
 
   for (const box of topBoxes) {
     if (box.type === 'ftyp') {
-      outChunks.push(rawBytes.slice(box.start, box.end));
+      pushChunk(rawBytes.subarray(box.start, box.end));
     } else if (box.type === 'moov') {
-      outChunks.push(cleanMoovBox(rawBytes, box, encInfo, durationSeconds));
-    } else if (box.type === 'sidx' || box.type === 'pssh') {
-      // Drop stale sidx offsets & pssh boxes after moof rewrite
+      pushChunk(cleanMoovBox(rawBytes, box, encInfo, durationSeconds));
+    } else if (box.type === 'sidx' || box.type === 'pssh' || box.type === 'mfra') {
+      // Drop stale sidx/mfra byte-offset tables & pssh boxes after moof rewrite
       continue;
     } else if (box.type === 'moof') {
       pendingMoof = box;
     } else if (box.type === 'mdat' && pendingMoof !== null) {
       const moofBox = pendingMoof;
       pendingMoof = null;
-      const mdatCopy = rawBytes.slice(box.start, box.end);
-      const mdatPayloadOffsetInFile = box.dataStart;
+      // Decrypt mdat payload in-place to avoid duplicating large audio buffers in 128 MB JSVM heap
+      const mdatView = rawBytes.subarray(box.start, box.end);
 
       // Process each traf inside moof
       const moofChildren = iterBoxes(rawBytes, moofBox.dataStart, moofBox.end);
       const newMoofParts = [];
-      const trunPatches = []; // { buf, relPos }
+      const trafPatchMeta = [];
+      const batchOffsets = [];
+      const batchLengths = [];
+      const batchIvChunks = [];
 
       for (const mc of moofChildren) {
         if (mc.type !== 'traf') {
-          newMoofParts.push(rawBytes.slice(mc.start, mc.end));
+          newMoofParts.push(rawBytes.subarray(mc.start, mc.end));
           continue;
         }
         const trafChildren = iterBoxes(rawBytes, mc.dataStart, mc.end);
@@ -1339,43 +1404,54 @@ function decryptCencMp4(rawBytes, contentKey16, durationSeconds = 0) {
             truns.push({ info: trunInfo, copy: trunCopy });
             keptTrafParts.push(trunCopy);
           } else {
-            keptTrafParts.push(rawBytes.slice(tc.start, tc.end));
+            keptTrafParts.push(rawBytes.subarray(tc.start, tc.end));
           }
         }
 
-        // Decrypt samples referenced by truns inside mdatCopy
-        if (sencEntries && sencEntries.length > 0) {
-          let sencIdx = 0;
-          let runningOffsetInMdat = box.hdrSize;
-          for (const t of truns) {
-            const ti = t.info;
-            if (ti.dataOffset !== null) {
-              const basePos = tfhd.baseDataOffset !== null ? tfhd.baseDataOffset : moofBox.start;
-              const absSampleStart = basePos + ti.dataOffset;
-              const relToMdat = absSampleStart - box.start;
-              if (relToMdat >= box.hdrSize && relToMdat <= mdatCopy.length) {
-                runningOffsetInMdat = relToMdat;
-              }
+        const origBasePos = tfhd.baseDataOffset !== null ? tfhd.baseDataOffset : moofBox.start;
+        const trunRelToMdat = [];
+
+        // Decrypt samples referenced by truns inside mdatView
+        let sencIdx = 0;
+        let runningOffsetInMdat = box.hdrSize;
+        for (const t of truns) {
+          const ti = t.info;
+          if (ti.dataOffset !== null) {
+            const absSampleStart = origBasePos + ti.dataOffset;
+            const relToMdat = absSampleStart - box.start;
+            trunRelToMdat.push(relToMdat);
+            if (relToMdat >= box.hdrSize && relToMdat <= mdatView.length) {
+              runningOffsetInMdat = relToMdat;
             }
+          } else {
+            trunRelToMdat.push(null);
+          }
+          if ((sencEntries && sencEntries.length > 0) || (encInfo.defaultPerSampleIVSize === 0 && encInfo.defaultConstantIV)) {
             for (let s = 0; s < ti.sampleCount; s++) {
               const sampleSize = ti.sizes[s];
-              if (runningOffsetInMdat + sampleSize > mdatCopy.length) {
+              if (runningOffsetInMdat + sampleSize > mdatView.length) {
                 throw new Error('CENC sample exceeds mdat boundary');
               }
-              const se = sencIdx < sencEntries.length ? sencEntries[sencIdx++] : null;
+              const se = (sencEntries && sencIdx < sencEntries.length) ? sencEntries[sencIdx++] : null;
               const ivSrc = (se && se.iv && se.iv.length > 0) ? se.iv : encInfo.defaultConstantIV;
               if (ivSrc && ivSrc.length > 0 && sampleSize > 0) {
-                _ctrScratch.fill(0);
-                _ctrScratch.set(ivSrc.subarray(0, Math.min(16, ivSrc.length)), 0);
+                const iv16 = new Uint8Array(16);
+                iv16.set(ivSrc.subarray(0, Math.min(16, ivSrc.length)), 0);
                 if (!se || !se.subSamples || se.subSamples.length === 0) {
-                  aes128CtrXor(rk, _ctrScratch, mdatCopy, runningOffsetInMdat, sampleSize, 0);
+                  if (hasNativeCtrBatch) {
+                    batchOffsets.push(runningOffsetInMdat);
+                    batchLengths.push(sampleSize);
+                    batchIvChunks.push(iv16);
+                  } else {
+                    aes128CtrXor(ensureRk(), iv16, mdatView, runningOffsetInMdat, sampleSize, 0);
+                  }
                 } else {
                   let sPos = runningOffsetInMdat;
                   let ksPos = 0;
                   for (const [clearLen, protLen] of se.subSamples) {
                     sPos += clearLen;
                     if (protLen > 0) {
-                      ksPos = aes128CtrXor(rk, _ctrScratch, mdatCopy, sPos, protLen, ksPos);
+                      ksPos = aes128CtrXor(ensureRk(), iv16, mdatView, sPos, protLen, ksPos);
                       sPos += protLen;
                     }
                   }
@@ -1386,51 +1462,58 @@ function decryptCencMp4(rawBytes, contentKey16, durationSeconds = 0) {
           }
         }
 
-        for (const t of truns) {
-          if (t.info.dataOffsetRelPos >= 0) {
-            trunPatches.push({ copy: t.copy, relPos: t.info.dataOffsetRelPos, oldOffset: t.info.dataOffset });
-          }
-        }
+        trafPatchMeta.push({
+          hasBaseOffset: (tfhd.flags & 0x000001) !== 0,
+          origBasePos,
+          trunRelToMdat
+        });
         newMoofParts.push(wrapBox('traf', keptTrafParts));
       }
 
-      // Compute delta between new moof size and old moof size and patch trun data_offsets BEFORE finalizing moof!
-      let newMoofPayloadLen = 0;
-      for (const p of newMoofParts) newMoofPayloadLen += p.length;
-      const newMoofSize = 8 + newMoofPayloadLen;
-      const delta = newMoofSize - moofBox.size;
-      if (delta !== 0 && trunPatches.length > 0) {
-        // Re-apply patches into rebuilt trafs inside newMoofParts -> patch via trunPatches first, then rebuild traf!
-        // Simpler: patch directly in the final newMoof buffer by finding trun boxes!
+      // Run native hardware-accelerated batch AES-128-CTR in one bridge call when available
+      if (hasNativeCtrBatch && batchOffsets.length > 0) {
+        const ivsConcat = new Uint8Array(batchIvChunks.length * 16);
+        for (let i = 0; i < batchIvChunks.length; i++) {
+          ivsConcat.set(batchIvChunks[i], i * 16);
+        }
+        host.crypto.aesCtrBatch(contentKey16, mdatView, ivsConcat, batchOffsets, batchLengths);
       }
+
+      const moofOutOffset = currentOutOffset;
       const newMoof = wrapBox('moof', newMoofParts);
-      if (delta !== 0) {
-        // Patch trun data_offset inside newMoof (only when tfhd does not use absolute base_data_offset)
-        for (const mc of iterBoxes(newMoof, 8, newMoof.length)) {
-          if (mc.type !== 'traf') continue;
-          let hasBaseOffset = false;
-          for (const tc of iterBoxes(newMoof, mc.dataStart, mc.end)) {
-            if (tc.type === 'tfhd') {
-              const f = (newMoof[tc.dataStart + 1] << 16) | (newMoof[tc.dataStart + 2] << 8) | newMoof[tc.dataStart + 3];
-              hasBaseOffset = (f & 0x000001) !== 0;
-            } else if (tc.type === 'trun' && !hasBaseOffset) {
-              const f = (newMoof[tc.dataStart + 1] << 16) | (newMoof[tc.dataStart + 2] << 8) | newMoof[tc.dataStart + 3];
-              if (f & 0x000001) {
-                const dv = new DataView(newMoof.buffer, newMoof.byteOffset, newMoof.byteLength);
-                const cur = dv.getInt32(tc.dataStart + 8, false);
-                dv.setInt32(tc.dataStart + 8, cur + delta, false);
-              }
+      const moofDv = new DataView(newMoof.buffer, newMoof.byteOffset, newMoof.byteLength);
+
+      // Rewrite both tfhd.base_data_offset (if present) and trun.data_offset accurately for the rebuilt layout
+      let trafIdx = 0;
+      for (const mc of iterBoxes(newMoof, 8, newMoof.length)) {
+        if (mc.type !== 'traf') continue;
+        const meta = trafPatchMeta[trafIdx++] || { hasBaseOffset: false, origBasePos: moofBox.start, trunRelToMdat: [] };
+        const hasAnyTrunDataOffset = meta.trunRelToMdat.some((v) => v !== null);
+        let trunIdx = 0;
+        for (const tc of iterBoxes(newMoof, mc.dataStart, mc.end)) {
+          if (tc.type === 'tfhd' && meta.hasBaseOffset) {
+            if (hasAnyTrunDataOffset) {
+              // Anchor base_data_offset at the new moof start so trun.data_offset is relative to newMoof
+              moofDv.setBigUint64(tc.dataStart + 8, BigInt(moofOutOffset), false);
+            } else {
+              // No trun data_offset: point base_data_offset directly to the shifted position inside mdat
+              const relToMdat = meta.origBasePos - box.start;
+              moofDv.setBigUint64(tc.dataStart + 8, BigInt(moofOutOffset + newMoof.length + relToMdat), false);
+            }
+          } else if (tc.type === 'trun') {
+            const relToMdat = meta.trunRelToMdat[trunIdx++];
+            const f = (newMoof[tc.dataStart + 1] << 16) | (newMoof[tc.dataStart + 2] << 8) | newMoof[tc.dataStart + 3];
+            if ((f & 0x000001) !== 0 && relToMdat !== null && relToMdat !== undefined) {
+              moofDv.setInt32(tc.dataStart + 8, newMoof.length + relToMdat, false);
             }
           }
         }
       }
 
-      // Sanity: ensure mdatPayloadOffsetInFile unused warning avoided
-      void mdatPayloadOffsetInFile;
-      outChunks.push(newMoof);
-      outChunks.push(mdatCopy);
+      pushChunk(newMoof);
+      pushChunk(mdatView);
     } else {
-      outChunks.push(rawBytes.slice(box.start, box.end));
+      pushChunk(rawBytes.subarray(box.start, box.end));
     }
   }
 
@@ -1560,15 +1643,25 @@ function getEffectiveStorefront() {
 }
 
 function extractMediaUserToken(raw) {
-  const s = safeStr(raw, 8192);
-  if (!s) return '';
-  const m = /(?:^|[;\s])media-user-token=([^;\s]+)/i.exec(s);
+  if (raw === null || raw === undefined) return '';
+  const full = String(raw).replace(/\0/g, '').trim();
+  if (!full) return '';
+  const stripQuotes = (v) => {
+    let t = v.trim();
+    if (t.length >= 2 && ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))) {
+      t = t.slice(1, -1).trim();
+    }
+    return t;
+  };
+  const m = /(?:^|[;\s])media-user-token=([^;\r\n]+)/i.exec(full);
   if (m && m[1]) {
-    try { return decodeURIComponent(m[1]).trim(); } catch (_) { return m[1].trim(); }
+    const rawVal = stripQuotes(m[1]);
+    try { return safeStr(decodeURIComponent(rawVal), 4096); } catch (_) { return safeStr(rawVal, 4096); }
   }
-  if (!s.includes('=') && s.length >= 20) return s;
-  if (s.endsWith('=') || s.endsWith('==')) {
-    if (!s.includes(';')) return s;
+  const clean = stripQuotes(full);
+  if (!clean.includes('=') && clean.length >= 20) return safeStr(clean, 4096);
+  if ((clean.endsWith('=') || clean.endsWith('==')) && !clean.includes(';')) {
+    return safeStr(clean, 4096);
   }
   return '';
 }
@@ -1699,7 +1792,8 @@ function mapAlbum(item) {
     ...(imageUrl ? { imageUrl } : {}),
     ...(released ? { released } : {}),
     ...(year && Number.isFinite(year) ? { year } : {}),
-    ...(attr.trackCount ? { trackCount: Number(attr.trackCount) } : {})
+    ...(attr.trackCount ? { trackCount: Number(attr.trackCount) } : {}),
+    ...(item.type === 'library-albums' ? { saved: true } : {})
   };
 }
 
@@ -1725,12 +1819,16 @@ function mapPlaylist(item) {
   const desc = attr.description && typeof attr.description === 'object'
     ? safeStr(attr.description.standard || attr.description.short, 400)
     : safeStr(attr.description, 400);
+  const isLibraryPl = item.type === 'library-playlists' || id.startsWith('p.');
+  const isFavorited = Array.isArray(attr.tags) && attr.tags.includes('favorited');
   return {
     id,
     name: safeStr(attr.name, 240) || 'Untitled Playlist',
     ...(imageUrl ? { imageUrl } : {}),
     ...(desc ? { description: desc } : {}),
-    ...(attr.curatorName ? { owner: safeStr(attr.curatorName, 120) } : {})
+    ...(attr.curatorName ? { owner: safeStr(attr.curatorName, 120) } : {}),
+    ...(isLibraryPl ? { mine: attr.canEdit !== false } : {}),
+    ...(isFavorited ? { fixed: true } : {})
   };
 }
 
@@ -1797,18 +1895,89 @@ function stripTags(str) {
   return decodeXml(String(str || '').replace(/<[^>]+>/g, ''));
 }
 
+function unwrapNestedBgSpans(inner) {
+  let out = '';
+  let pos = 0;
+  const openRe = /<span\b[^>]*\bttm:role="x-bg"[^>]*>/gi;
+  while (pos < inner.length) {
+    openRe.lastIndex = pos;
+    const m = openRe.exec(inner);
+    if (!m) {
+      out += inner.slice(pos);
+      break;
+    }
+    const start = m.index;
+    const bodyStart = start + m[0].length;
+    // Find matching closing </span> with nesting depth tracking
+    let depth = 1;
+    let scan = bodyStart;
+    const tagRe = /<\/?span\b[^>]*>/gi;
+    let closeStart = -1;
+    let closeEnd = -1;
+    while (scan < inner.length) {
+      tagRe.lastIndex = scan;
+      const tm = tagRe.exec(inner);
+      if (!tm) break;
+      if (tm[0].startsWith('</')) {
+        depth--;
+        if (depth === 0) {
+          closeStart = tm.index;
+          closeEnd = tm.index + tm[0].length;
+          break;
+        }
+      } else if (!tm[0].endsWith('/>')) {
+        depth++;
+      }
+      scan = tm.index + tm[0].length;
+    }
+    if (closeStart < 0) {
+      out += inner.slice(pos);
+      break;
+    }
+    const body = inner.slice(bodyStart, closeStart);
+    out += inner.slice(pos, start);
+    if (/<span\b/i.test(body)) {
+      // Unwrap outer x-bg container so inner timed word spans parse cleanly without truncating at 1st </span>
+      out += body;
+    } else {
+      // Leaf x-bg span with direct timing attributes: keep intact
+      out += inner.slice(start, closeEnd);
+    }
+    pos = closeEnd;
+  }
+  return out;
+}
+
 function parseAppleTTML(ttml) {
   if (!ttml || typeof ttml !== 'string') return null;
-  const translations = new Map();
-  const tbRe = /<translation\b[^>]*>([\s\S]*?)<\/translation>/gi;
+  const preferredLang = hostLanguage().toLowerCase();
+  const preferredPrefix = preferredLang.split('-')[0];
+  let bestTransScore = -1;
+  let translations = new Map();
+  const tbRe = /<translation\b([^>]*)>([\s\S]*?)<\/translation>/gi;
   let tb;
   while ((tb = tbRe.exec(ttml)) !== null) {
+    const tAttrs = tb[1] || '';
+    const tType = (/\btype="([^"]+)"/i.exec(tAttrs)?.[1] || '').toLowerCase();
+    const tLang = (/\b(?:xml:)?lang="([^"]+)"/i.exec(tAttrs)?.[1] || '').toLowerCase();
+    let score = tType === 'pronunciation' ? 1 : 10;
+    if (tLang && tType !== 'pronunciation') {
+      if (tLang === preferredLang) score = 100;
+      else if (preferredPrefix && tLang.startsWith(preferredPrefix)) score = 80;
+      else if (tLang.startsWith('zh') && preferredPrefix === 'zh') score = 70;
+      else score = 20;
+    }
+    const blockMap = new Map();
     const txRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
     let tx;
-    while ((tx = txRe.exec(tb[1])) !== null) {
+    while ((tx = txRe.exec(tb[2])) !== null) {
       const f = /(?:itunes:)?for="([^"]+)"/i.exec(tx[1]);
       const body = stripTags(tx[2]).trim();
-      if (f && body) translations.set(f[1], body);
+      if (f && body) blockMap.set(f[1], body);
+    }
+    if (blockMap.size > 0 && score > bestTransScore) {
+      bestTransScore = score;
+      translations = blockMap;
     }
   }
 
@@ -1829,26 +1998,17 @@ function parseAppleTTML(ttml) {
       if (clean) inlineTrans = clean;
       return '';
     });
+    inner = inner.replace(/<span\b[^>]*ttm:role="x-roman"[^>]*>[\s\S]*?<\/span>/gi, '');
     const translation = inlineTrans || (key ? translations.get(key) : undefined);
 
+    const flatInner = unwrapNestedBgSpans(inner);
     const words = [];
     const spanRe = /<span\b([^>]*)>([\s\S]*?)<\/span>(\s*)/gi;
     let sm;
-    while ((sm = spanRe.exec(inner)) !== null) {
+    while ((sm = spanRe.exec(flatInner)) !== null) {
       const sAttrs = sm[1];
       const sBody = sm[2];
       const trail = sm[3] ? ' ' : '';
-      if (/ttm:role="x-bg"/i.test(sAttrs)) {
-        const bgRe = /<span\b([^>]*)>([\s\S]*?)<\/span>(\s*)/gi;
-        let bm;
-        while ((bm = bgRe.exec(sBody)) !== null) {
-          const ws = parseTtmlTimeMs(/\bbegin="([^"]+)"/i.exec(bm[1])?.[1]);
-          const we = parseTtmlTimeMs(/\bend="([^"]+)"/i.exec(bm[1])?.[1]);
-          const wt = stripTags(bm[2]) + (bm[3] ? ' ' : '');
-          if (ws !== undefined && we !== undefined && wt) words.push({ start: ws, end: we, text: wt });
-        }
-        continue;
-      }
       const ws = parseTtmlTimeMs(/\bbegin="([^"]+)"/i.exec(sAttrs)?.[1]);
       const we = parseTtmlTimeMs(/\bend="([^"]+)"/i.exec(sAttrs)?.[1]);
       const wt = stripTags(sBody) + trail;
@@ -1859,7 +2019,7 @@ function parseAppleTTML(ttml) {
 
     const text = words.length > 0
       ? words.map((w) => w.text).join('').replace(/\s+/g, ' ').trim()
-      : stripTags(inner).replace(/\s+/g, ' ').trim();
+      : stripTags(flatInner).replace(/\s+/g, ' ').trim();
     if (!text) continue;
     const line = { start, text };
     if (end !== undefined && end >= start) line.end = end;
@@ -1901,9 +2061,12 @@ function parseAacHlsPlaylist(body, baseUrl) {
   let kidB64 = '';
   let duration = 0;
   let hasExplicitWv = false;
+  let expectSegmentUri = false;
+  const segments = [];
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
+    if (!line) continue;
     if (line.startsWith('#EXT-X-KEY:')) {
       const attrs = parseHlsAttrs(line.slice('#EXT-X-KEY:'.length));
       const uri = attrs.URI || '';
@@ -1927,12 +2090,30 @@ function parseAacHlsPlaylist(body, baseUrl) {
     } else if (line.startsWith('#EXTINF:')) {
       const v = parseFloat(line.slice('#EXTINF:'.length).split(',')[0]);
       if (Number.isFinite(v) && v > 0) duration += v;
+      expectSegmentUri = true;
+    } else if (!line.startsWith('#')) {
+      if (expectSegmentUri) {
+        segments.push(resolveUrl(baseUrl, line));
+        expectSegmentUri = false;
+      }
     }
   }
 
+  if (!mediaUri && segments.length > 0) {
+    mediaUri = segments[0];
+  }
   if (!mediaUri) throw fail('unavailable', tr('Apple Music has no playable AAC stream for this song'));
   if (!keyUri || !kidB64) throw fail('unavailable', 'Apple Music playlist missing Widevine key metadata');
-  return { mediaUri, keyUri, kidB64, duration };
+  const distinctSegments = segments.filter((u) => u && u !== mediaUri);
+  const isMultiSegment = distinctSegments.length > 0;
+  return {
+    mediaUri,
+    segments: isMultiSegment ? segments : [],
+    isMultiSegment,
+    keyUri,
+    kidB64,
+    duration
+  };
 }
 
 function readMapCache(key) {
@@ -1952,27 +2133,34 @@ function writeMapCache(key, map, maxEntries) {
   storeSet(key, map);
 }
 
-async function postWebPlaybackEndpoint(endpoint, payload, _retriedDev = false) {
+async function postWebPlaybackEndpoint(endpoint, payload, { extraHeaders = null, _retriedDev = false } = {}) {
   const sess = getSession();
   if (!sess || !sess.mediaUserToken) {
     throw fail('signIn', tr('Please sign in to Apple Music first'));
   }
   const devToken = await getDeveloperToken(_retriedDev);
+  const headers = {
+    'Authorization': `Bearer ${devToken}`,
+    'Media-User-Token': sess.mediaUserToken,
+    'X-Apple-Music-User-Token': sess.mediaUserToken,
+    'Origin': MUSIC_WEB_BASE,
+    'Referer': `${MUSIC_WEB_BASE}/`,
+    'User-Agent': DEFAULT_UA,
+    'Content-Type': 'application/json',
+    'Accept': 'application/json'
+  };
+  if (extraHeaders && typeof extraHeaders === 'object') {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v !== undefined && v !== null) headers[k] = String(v);
+    }
+  }
   const res = await fetch(endpoint, {
     method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${devToken}`,
-      'Media-User-Token': sess.mediaUserToken,
-      'Origin': MUSIC_WEB_BASE,
-      'Referer': `${MUSIC_WEB_BASE}/`,
-      'User-Agent': DEFAULT_UA,
-      'Content-Type': 'application/json',
-      'Accept': 'application/json'
-    },
+    headers,
     body: JSON.stringify(payload)
   });
   if (res.status === 401 && !_retriedDev) {
-    return postWebPlaybackEndpoint(endpoint, payload, true);
+    return postWebPlaybackEndpoint(endpoint, payload, { extraHeaders, _retriedDev: true });
   }
   const text = await res.text();
   let doc = null;
@@ -2019,7 +2207,7 @@ async function resolveCatalogAdamId(trackId) {
 async function acquireWidevineContentKey(adamId, media) {
   const kidRaw = base64ToBytes(media.kidB64);
   if (kidRaw.length === 0) throw fail('unavailable', 'Invalid Widevine KID');
-  const kid16 = kidRaw.length > 16 ? kidRaw.subarray(kidRaw.length - 16) : kidRaw;
+  const kid16 = extractWidevineKid16(kidRaw);
   const kidHex = bytesToHex(kid16);
 
   const keyCache = readMapCache(STORAGE_WV_KEYS);
@@ -2028,13 +2216,16 @@ async function acquireWidevineContentKey(adamId, media) {
   }
 
   const wvSession = createWidevineSession(kid16);
-  const licDoc = await postWebPlaybackEndpoint(WEB_LICENSE_URL, {
+  const licenseEndpoint = safeStr(media.keyServerUrl, 2048) || WEB_LICENSE_URL;
+  const licDoc = await postWebPlaybackEndpoint(licenseEndpoint, {
     challenge: bytesToBase64(wvSession.challenge),
     uri: media.keyUri,
     'key-system': 'com.widevine.alpha',
-    adamId,
+    adamId: safeStr(media.songId, 128) || adamId,
     isLibrary: false,
     'user-initiated': true
+  }, {
+    extraHeaders: { 'X-Apple-Renewal': 'true' }
   });
   const licB64 = safeStr(licDoc.license, 65536);
   if (!licB64) {
@@ -2057,6 +2248,42 @@ async function acquireWidevineContentKey(adamId, media) {
   return chosen;
 }
 
+function selectCencPlaylistAsset(song) {
+  const assets = Array.isArray(song.assets) ? song.assets : [];
+  // Prefer exact 28:ctrp256 (256 kbps AAC-LC CENC)
+  const exact = assets.find((a) => a && a.flavor === '28:ctrp256' && a.URL);
+  if (exact) {
+    return { url: safeStr(exact.URL, 4096), bitRate: 256000, label: 'AAC 256k' };
+  }
+  // Fallback to highest-bitrate CENC ctrp asset (e.g., 32:ctrp64)
+  let best = null;
+  let bestKbps = -1;
+  for (const a of assets) {
+    if (!a || !a.URL || typeof a.flavor !== 'string') continue;
+    const m = /^\d+:ctrp(\d+)$/i.exec(a.flavor.trim());
+    if (m) {
+      const kbps = Number(m[1]) || 0;
+      if (kbps > bestKbps) {
+        bestKbps = kbps;
+        best = a;
+      }
+    }
+  }
+  if (best) {
+    return {
+      url: safeStr(best.URL, 4096),
+      bitRate: bestKbps > 0 ? bestKbps * 1000 : 256000,
+      label: bestKbps > 0 ? `AAC ${bestKbps}k` : 'AAC'
+    };
+  }
+  // Final fallback only if song.assets did not carry a ctrp media playlist
+  const fallbackUrl = safeStr(song['hls-playlist-url'], 4096);
+  if (fallbackUrl) {
+    return { url: fallbackUrl, bitRate: 256000, label: 'AAC 256k' };
+  }
+  return null;
+}
+
 async function fetchAacMediaDescriptor(adamId, forceRefresh = false) {
   const trackCache = readMapCache(STORAGE_TRACK_CACHE);
   const cached = trackCache[adamId];
@@ -2070,18 +2297,23 @@ async function fetchAacMediaDescriptor(adamId, forceRefresh = false) {
   });
   const song = Array.isArray(wpDoc.songList) ? wpDoc.songList[0] : null;
   if (!song) throw fail('unavailable', tr('Apple Music has no playable AAC stream for this song'));
-  let playlistUrl = safeStr(song['hls-playlist-url'], 4096);
-  if (!playlistUrl && Array.isArray(song.assets)) {
-    const match = song.assets.find((a) => a && a.flavor === '28:ctrp256' && a.URL);
-    if (match) playlistUrl = safeStr(match.URL, 4096);
+  const selected = selectCencPlaylistAsset(song);
+  if (!selected || !selected.url) {
+    throw fail('unavailable', tr('Apple Music has no playable AAC stream for this song'));
   }
-  if (!playlistUrl) throw fail('unavailable', tr('Apple Music has no playable AAC stream for this song'));
 
-  const plRes = await fetch(playlistUrl, { headers: { 'User-Agent': DEFAULT_UA } });
+  const plRes = await fetch(selected.url, { headers: { 'User-Agent': DEFAULT_UA } });
   if (!plRes.ok) throw fail('network', `Failed to fetch Apple HLS playlist (HTTP ${plRes.status})`);
   const plBody = await plRes.text();
-  const parsed = parseAacHlsPlaylist(plBody, playlistUrl);
-  const entry = { ...parsed, at: Date.now() };
+  const parsed = parseAacHlsPlaylist(plBody, selected.url);
+  const entry = {
+    ...parsed,
+    keyServerUrl: safeStr(song['hls-key-server-url'], 2048) || WEB_LICENSE_URL,
+    songId: safeStr(song.songId, 128) || adamId,
+    bitRate: selected.bitRate,
+    label: selected.label,
+    at: Date.now()
+  };
   trackCache[adamId] = entry;
   writeMapCache(STORAGE_TRACK_CACHE, trackCache, MAX_TRACK_URL_CACHE);
   return entry;
@@ -2372,6 +2604,28 @@ export async function search({ query, kind, type, offset = 0 } = {}) {
   return res;
 }
 
+async function fetchAllTracksFromRel(tracksRel, auth, maxPages = 10) {
+  const raw = Array.isArray(tracksRel && tracksRel.data) ? [...tracksRel.data] : [];
+  let nextPath = tracksRel && typeof tracksRel.next === 'string' ? tracksRel.next : '';
+  let pages = 1;
+  while (nextPath && pages < maxPages) {
+    try {
+      const nextDoc = await ampRequest('GET', nextPath, {
+        query: { l: hostLanguage() },
+        auth
+      });
+      if (Array.isArray(nextDoc.data) && nextDoc.data.length > 0) {
+        raw.push(...nextDoc.data);
+      }
+      nextPath = typeof nextDoc.next === 'string' ? nextDoc.next : '';
+      pages++;
+    } catch (_) {
+      break;
+    }
+  }
+  return raw.map(mapSong).filter(Boolean);
+}
+
 export async function album({ id }) {
   const sf = getEffectiveStorefront();
   const isLib = String(id).startsWith('l.');
@@ -2385,10 +2639,8 @@ export async function album({ id }) {
   const item = Array.isArray(doc.data) ? doc.data[0] : null;
   if (!item) throw fail('unavailable', 'Album not found');
   const mapped = mapAlbum(item);
-  const rawTracks = item.relationships && item.relationships.tracks && Array.isArray(item.relationships.tracks.data)
-    ? item.relationships.tracks.data
-    : [];
-  const tracks = rawTracks.map(mapSong).filter(Boolean);
+  const tracksRel = item.relationships && item.relationships.tracks ? item.relationships.tracks : {};
+  const tracks = await fetchAllTracksFromRel(tracksRel, isLib);
   return { album: mapped, tracks };
 }
 
@@ -2419,20 +2671,20 @@ export async function playlist({ id }) {
     ? `/v1/me/library/playlists/${encodeURIComponent(id)}`
     : `/v1/catalog/${sf}/playlists/${encodeURIComponent(id)}`;
   const doc = await ampRequest('GET', path, {
-    query: { include: 'tracks', l: hostLanguage() },
+    query: { include: 'tracks', l: hostLanguage(), ...(isLib ? { 'extend[library-playlists]': 'tags' } : {}) },
     auth: isLib
   });
   const item = Array.isArray(doc.data) ? doc.data[0] : null;
   if (!item) throw fail('unavailable', 'Playlist not found');
   const mapped = mapPlaylist(item);
   const tracksRel = item.relationships && item.relationships.tracks ? item.relationships.tracks : {};
-  const tracks = Array.isArray(tracksRel.data) ? tracksRel.data.map(mapSong).filter(Boolean) : [];
+  const tracks = await fetchAllTracksFromRel(tracksRel, isLib);
   return { ...mapped, tracks };
 }
 
 export async function playlists() {
   const doc = await ampRequest('GET', '/v1/me/library/playlists', {
-    query: { limit: 100, l: hostLanguage() },
+    query: { limit: 100, l: hostLanguage(), 'extend[library-playlists]': 'tags' },
     auth: true
   });
   return (doc.data || []).map(mapPlaylist).filter(Boolean);
@@ -2444,7 +2696,11 @@ export async function createPlaylist({ name }) {
     auth: true
   });
   const item = Array.isArray(doc.data) ? doc.data[0] : null;
-  return item ? mapPlaylist(item) : { id: '', name };
+  if (item) {
+    const mapped = mapPlaylist(item);
+    return { ...mapped, mine: true };
+  }
+  return { id: '', name: safeStr(name, 200) || 'New Playlist', mine: true };
 }
 
 export async function deletePlaylist({ id }) {
@@ -2466,10 +2722,41 @@ export async function addToPlaylist({ id, playlistId, trackIds }) {
 
 export async function removeFromPlaylist({ id, playlistId, trackIds }) {
   const targetId = id || playlistId;
-  const ids = (Array.isArray(trackIds) ? trackIds : []).map((x) => String(x)).filter(Boolean);
-  if (!targetId || ids.length === 0) return;
+  const rawIds = (Array.isArray(trackIds) ? trackIds : []).map((x) => String(x)).filter(Boolean);
+  if (!targetId || rawIds.length === 0) return;
+
+  const libIds = [];
+  const needLookup = new Set();
+  for (const tid of rawIds) {
+    if (tid.startsWith('i.')) libIds.push(tid);
+    else needLookup.add(tid);
+  }
+
+  // Resolve numeric catalog IDs to the playlist's i.* library-song IDs required by DELETE
+  if (needLookup.size > 0) {
+    let nextPath = `/v1/me/library/playlists/${encodeURIComponent(targetId)}/tracks`;
+    let pages = 0;
+    while (nextPath && pages < 10 && needLookup.size > 0) {
+      const doc = await ampRequest('GET', nextPath, {
+        query: pages === 0 ? { limit: 100, l: hostLanguage() } : { l: hostLanguage() },
+        auth: true
+      });
+      for (const item of (doc.data || [])) {
+        if (!item || !item.id) continue;
+        const attr = item.attributes || {};
+        const catId = String((attr.playParams && attr.playParams.catalogId) || '');
+        if (catId && needLookup.has(catId)) {
+          libIds.push(String(item.id));
+        }
+      }
+      nextPath = typeof doc.next === 'string' ? doc.next : '';
+      pages++;
+    }
+  }
+
+  const finalIds = libIds.length > 0 ? libIds : rawIds;
   await ampRequest('DELETE', `/v1/me/library/playlists/${encodeURIComponent(targetId)}/tracks`, {
-    query: { 'ids[library-songs]': ids.join(',') },
+    query: { 'ids[library-songs]': finalIds.join(','), mode: 'all' },
     auth: true
   });
 }
@@ -2486,6 +2773,31 @@ export async function savedAlbums({ offset = 0 } = {}) {
   };
 }
 
+async function resolveLibraryAlbumId(id) {
+  const s = String(id || '').trim();
+  if (!s || s.startsWith('l.')) return s;
+  const sf = getEffectiveStorefront();
+  try {
+    const doc = await ampRequest('GET', `/v1/catalog/${sf}/albums/${encodeURIComponent(s)}/library`, {
+      query: { l: hostLanguage() },
+      auth: true
+    });
+    const lib = Array.isArray(doc.data) ? doc.data[0] : null;
+    if (lib && lib.id) return String(lib.id);
+  } catch (_) {}
+  try {
+    const doc = await ampRequest('GET', '/v1/me/library/albums', {
+      query: { limit: 100, l: hostLanguage() },
+      auth: true
+    });
+    for (const item of (doc.data || [])) {
+      const catId = String((item && item.attributes && item.attributes.playParams && item.attributes.playParams.catalogId) || '');
+      if (catId === s && item.id) return String(item.id);
+    }
+  } catch (_) {}
+  return s;
+}
+
 export async function saveAlbum({ id, on, saved }) {
   const want = on !== undefined ? Boolean(on) : Boolean(saved);
   if (want) {
@@ -2494,19 +2806,50 @@ export async function saveAlbum({ id, on, saved }) {
       auth: true
     });
   } else {
-    await ampRequest('DELETE', `/v1/me/library/albums/${encodeURIComponent(id)}`, { auth: true });
+    const libId = await resolveLibraryAlbumId(id);
+    await ampRequest('DELETE', `/v1/me/library/albums/${encodeURIComponent(libId)}`, { auth: true });
   }
+}
+
+async function findFavoritedPlaylistId() {
+  try {
+    const doc = await ampRequest('GET', '/v1/me/library/playlists', {
+      query: { limit: 100, l: hostLanguage(), 'extend[library-playlists]': 'tags' },
+      auth: true
+    });
+    for (const pl of (doc.data || [])) {
+      const tags = pl && pl.attributes && pl.attributes.tags;
+      if (Array.isArray(tags) && tags.includes('favorited') && pl.id) {
+        return String(pl.id);
+      }
+    }
+  } catch (_) {}
+  return '';
 }
 
 export async function liked({ offset = 0 } = {}) {
   const off = Math.max(0, Number(offset) || 0);
+  const favPlId = await findFavoritedPlaylistId();
+  if (favPlId) {
+    try {
+      const doc = await ampRequest('GET', `/v1/me/library/playlists/${encodeURIComponent(favPlId)}/tracks`, {
+        query: { limit: 50, offset: off, l: hostLanguage() },
+        auth: true
+      });
+      return {
+        tracks: (doc.data || []).map(mapSong).filter(Boolean),
+        more: Boolean(doc.next)
+      };
+    } catch (err) {
+      if (err && err.code === 'signIn') throw err;
+      // AMP API returns HTTP 404 (code 40402) when the user's favorited playlist exists but is currently empty
+      return { tracks: [], more: false };
+    }
+  }
   const doc = await ampRequest('GET', '/v1/me/library/songs', {
-    query: { limit: 50, offset: off, l: hostLanguage(), 'filter[favorited]': 'true' },
-    auth: true
-  }).catch(() => ampRequest('GET', '/v1/me/library/songs', {
     query: { limit: 50, offset: off, l: hostLanguage() },
     auth: true
-  }));
+  });
   return {
     tracks: (doc.data || []).map(mapSong).filter(Boolean),
     more: Boolean(doc.next)
@@ -2539,12 +2882,20 @@ export async function like({ id, on, liked: isFav }) {
   const want = on !== undefined ? Boolean(on) : Boolean(isFav);
   const adamId = await resolveCatalogAdamId(id);
   if (want) {
+    await ampRequest('POST', '/v1/me/favorites', {
+      query: { 'ids[songs]': adamId },
+      auth: true
+    });
     await ampRequest('PUT', `/v1/me/ratings/songs/${encodeURIComponent(adamId)}`, {
       body: { type: 'rating', attributes: { value: 1 } },
       auth: true
-    });
+    }).catch(() => {});
   } else {
-    await ampRequest('DELETE', `/v1/me/ratings/songs/${encodeURIComponent(adamId)}`, { auth: true });
+    await ampRequest('DELETE', '/v1/me/favorites', {
+      query: { 'ids[songs]': adamId },
+      auth: true
+    });
+    await ampRequest('DELETE', `/v1/me/ratings/songs/${encodeURIComponent(adamId)}`, { auth: true }).catch(() => {});
   }
 }
 
@@ -2686,6 +3037,10 @@ export async function stream({ id }) {
       };
     }
   } else {
+    if (allowPreview) {
+      const preview = await fetchPreviewStream(adamId);
+      if (preview) return preview;
+    }
     throw fail('unsupported', tr('Host mediaCache is required to play decrypted Apple Music streams'));
   }
 
@@ -2695,15 +3050,33 @@ export async function stream({ id }) {
     try {
       const media = await fetchAacMediaDescriptor(adamId, attempt > 0);
       const contentKey = await acquireWidevineContentKey(adamId, media);
-      const mediaRes = await fetch(media.mediaUri, { headers: { 'User-Agent': DEFAULT_UA } });
-      if (!mediaRes.ok) {
-        if (attempt === 0 && (mediaRes.status === 403 || mediaRes.status === 404 || mediaRes.status === 410)) {
-          continue;
+      const fetchBytes = async (u) => {
+        const r = await fetch(u, { headers: { 'User-Agent': DEFAULT_UA } });
+        if (!r.ok) {
+          const e = fail('network', `Failed to download Apple Music AAC stream (HTTP ${r.status})`);
+          e.httpStatus = r.status;
+          throw e;
         }
-        throw fail('network', `Failed to download Apple Music AAC stream (HTTP ${mediaRes.status})`);
+        if (typeof r.bytes === 'function') {
+          return await r.bytes();
+        }
+        return new Uint8Array(await r.arrayBuffer());
+      };
+
+      let rawBytes;
+      if (media.isMultiSegment && Array.isArray(media.segments) && media.segments.length > 0) {
+        const parts = [];
+        if (media.mediaUri && media.mediaUri !== media.segments[0]) {
+          parts.push(await fetchBytes(media.mediaUri));
+        }
+        for (const segUrl of media.segments) {
+          parts.push(await fetchBytes(segUrl));
+        }
+        rawBytes = concatBytes(...parts);
+      } else {
+        rawBytes = await fetchBytes(media.mediaUri);
       }
-      const rawBuf = await mediaRes.arrayBuffer();
-      const rawBytes = new Uint8Array(rawBuf);
+
       const decrypted = decryptCencMp4(rawBytes, contentKey, media.duration);
       const localFileUrl = host.mediaCache.write(cacheKey, decrypted, 'm4a');
       if (!localFileUrl) {
@@ -2714,13 +3087,16 @@ export async function stream({ id }) {
         url: localFileUrl,
         type: 'm4a',
         codec: 'aac',
-        bitRate: 256000,
+        bitRate: Number(media.bitRate) || 256000,
         quality: 'high',
-        label: 'AAC 256k'
+        label: media.label || 'AAC 256k'
       };
     } catch (err) {
       lastErr = err;
       if (err && err.code === 'signIn') throw err;
+      if (attempt === 0 && err && (err.httpStatus === 403 || err.httpStatus === 404 || err.httpStatus === 410)) {
+        continue;
+      }
     }
   }
 
@@ -2747,11 +3123,13 @@ export const __internal = {
   encodeProto,
   decodeProto,
   parseWvdV2,
+  extractWidevineKid16,
   createWidevineSession,
   deriveWidevineKeys,
   parseWidevineLicense,
   decryptCencMp4,
   parseAacHlsPlaylist,
+  selectCencPlaylistAsset,
   parseAppleTTML,
   extractDeveloperJwtFromJs,
   extractMediaUserToken
