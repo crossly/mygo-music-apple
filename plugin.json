@@ -1,0 +1,69 @@
+{
+  "id": "apple-music",
+  "name": "Apple Music",
+  "version": "2026.12.30.1",
+  "minAppVersion": "0.0.1",
+  "main": "index.js",
+  "icon": "icon.svg",
+  "playback": "stream",
+  "permissions": {
+    "network": [
+      "music.apple.com",
+      "amp-api.music.apple.com",
+      "amp-api-edge.music.apple.com",
+      "play.music.apple.com",
+      "play.itunes.apple.com",
+      "*.itunes.apple.com",
+      "*.mzstatic.com",
+      "*.apple.com",
+      "lrclib.net"
+    ]
+  },
+  "requestHeaders": [
+    {
+      "hosts": [
+        "*.mzstatic.com"
+      ],
+      "kinds": [
+        "image"
+      ],
+      "headers": {
+        "Referer": "https://music.apple.com/"
+      }
+    }
+  ],
+  "settings": [
+    {
+      "key": "mediaUserToken",
+      "label": "Media User Token (Fallback)",
+      "help": "Optional manual media-user-token cookie from music.apple.com. Leave blank to sign in via WebView automatically.",
+      "type": "password"
+    },
+    {
+      "key": "storefront",
+      "label": "Storefront Region",
+      "help": "Two-letter country code (e.g. cn, us, jp, hk, tw). Leave empty to auto-detect from your Apple Music account.",
+      "type": "text"
+    },
+    {
+      "key": "wvdBase64",
+      "label": "Custom Widevine Device (.wvd Base64, Optional)",
+      "help": "Optional custom Widevine L3 .wvd v2 base64 blob for 256 kbps AAC decryption. Leave blank to use the built-in L3 device.",
+      "type": "password"
+    },
+    {
+      "key": "previewFallback",
+      "label": "Allow 30s Preview When Signed Out",
+      "help": "When not signed in (or when a track has no full AAC license), fall back to Apple's 30-second AAC preview.",
+      "type": "boolean"
+    }
+  ],
+  "navigation": [
+    { "builtin": "home" },
+    { "title": "Charts", "page": "charts", "icon": "chart" },
+    { "builtin": "liked" },
+    { "builtin": "savedAlbums" },
+    { "title": "Recently Added", "page": "recentlyAdded", "icon": "album" },
+    { "builtin": "stations" }
+  ]
+}

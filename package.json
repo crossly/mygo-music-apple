@@ -1,0 +1,16 @@
+{
+  "name": "mygo-music-apple",
+  "version": "2026.12.30",
+  "description": "Pure-JS Apple Music plugin for Molly Music (HarmonyOS NEXT) & MyGo Music — zero external processes, WebView sign-in, full catalog/library, word-synced TTML lyrics, and 256 kbps AAC Widevine L3 + CENC fMP4 playback.",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test test/index.test.mjs"
+  },
+  "keywords": [
+    "mygo-music-plugin",
+    "molly-music",
+    "apple-music"
+  ],
+  "license": "MIT"
+}
